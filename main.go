@@ -113,12 +113,13 @@ func main() {
 			}
 
 			targetURL := &url.URL{
-				Scheme:   "https",
-				Host:     strings.ToLower(targetHost),
-				Path:     targetPath,
-				RawQuery: pr.In.URL.RawQuery,
+				Scheme: "https",
+				Host:   strings.ToLower(targetHost),
 			}
 			pr.SetURL(targetURL)
+			pr.Out.URL.Path = targetPath
+			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = targetURL.Host
 
 			// Strip relay secret & proxy/forwarding headers so upstream sees clean egress IP
