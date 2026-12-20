@@ -248,3 +248,77 @@ func TestServeWithRebindRecoversAfterListenerFailure(t *testing.T) {
 		t.Fatal("serveWithRebind did not shut down cleanly on context cancel")
 	}
 }
+
+func TestServeWithRebindDrainsInFlightRequestOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(inHandler)
+		<-releaseHandler
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("drained"))
+	})
+
+	addrCh := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithRebindListen(ctx, "127.0.0.1:0", "drain-node", 0, h, nil,
+			func(ctx context.Context, network, addr string) (net.Listener, error) {
+				var lc net.ListenConfig
+				ln, err := lc.Listen(ctx, network, addr)
+				if err == nil {
+					addrCh <- ln.Addr().String()
+				}
+				return ln, err
+			})
+	}()
+
+	addr := <-addrCh
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := http.Get("http://" + addr + "/slow")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	<-inHandler
+	cancel()
+
+	// Shutdown must wait for the in-flight request rather than forcibly closing it.
+	select {
+	case err := <-done:
+		t.Fatalf("serveWithRebind exited prematurely before in-flight request drained (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(releaseHandler)
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("in-flight request failed during graceful shutdown: %v", err)
+	case resp := <-respCh:
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "drained" {
+			t.Fatalf("unexpected drained response: code=%d body=%q", resp.StatusCode, string(body))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for drained response")
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil shutdown error, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serveWithRebind did not exit after draining")
+	}
+}

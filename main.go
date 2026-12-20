@@ -194,7 +194,7 @@ func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]boo
 				})
 				return
 			}
-			log.Printf("upstream error (%s): %v", r.URL.Path, err)
+			log.Printf("upstream error (%q): %v", r.URL.Path, err)
 			w.Header().Set("X-Relay-Node", nodeName)
 			writeJSON(w, http.StatusBadGateway, map[string]any{
 				"error": "upstream_error",
@@ -236,7 +236,7 @@ func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]boo
 		if slash >= 0 {
 			host = trimmed[:slash]
 		}
-		host = strings.ToLower(strings.TrimSpace(host))
+		host = strings.ToLower(host)
 		if host == "" || !allowedHosts[host] {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "host_not_allowed"})
 			return
@@ -332,7 +332,9 @@ func serveWithRebindListen(
 		}
 
 		serveDone := make(chan struct{})
+		shutdownDone := make(chan struct{})
 		go func() {
+			defer close(shutdownDone)
 			select {
 			case <-ctx.Done():
 				shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -345,11 +347,14 @@ func serveWithRebindListen(
 		log.Printf("ip-relay [%s] listening on %s (%d allowed hosts)", nodeName, ln.Addr().String(), allowedCount)
 		err = srv.Serve(ln)
 		close(serveDone)
-		_ = srv.Close()
 
 		if ctx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
+			<-shutdownDone
 			return nil
 		}
+
+		<-shutdownDone
+		_ = srv.Close()
 
 		if time.Since(startedAt) >= healthyWindow {
 			backoff = minBackoff
