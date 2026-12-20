@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,9 +30,9 @@ func TestHandlerHealthAuthAllowlistAndHeaderStrip(t *testing.T) {
 		}, nil
 	})
 
-	h := newHandler("test-node", []byte("s3cr3t"), map[string]bool{"api.groq.com": true}, rt)
+	h := newHandler("test-node", []byte("s3cr3t"), map[string]bool{"api.groq.com": true}, rt, defaultMaxBodyBytes)
 
-	// 1. /health
+	// 1. /health GET, HEAD, and disallowed POST
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if rec.Code != http.StatusOK || rec.Header().Get("X-Relay-Node") != "test-node" {
@@ -39,6 +43,18 @@ func TestHandlerHealthAuthAllowlistAndHeaderStrip(t *testing.T) {
 		t.Fatalf("unexpected health body: %q", rec.Body.String())
 	}
 
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/health", nil))
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("expected 200 empty HEAD /health, got code=%d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/health", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /health, got %d", rec.Code)
+	}
+
 	// 2. Unauthorized
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/r/api.groq.com/openai/v1/models", nil))
@@ -46,30 +62,34 @@ func TestHandlerHealthAuthAllowlistAndHeaderStrip(t *testing.T) {
 		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 
-	// 3. Disallowed host
-	rec = httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/r/evil.example/v1/models", nil)
-	req.Header.Set("X-Relay-Secret", "s3cr3t")
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403, got %d", rec.Code)
+	// 3. Disallowed host & port injection attempt
+	for _, badPath := range []string{"/r/evil.example/v1/models", "/r/api.groq.com:8443/v1/models", "/r/"} {
+		rec = httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, badPath, nil)
+		req.Header.Set("X-Relay-Secret", "s3cr3t")
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %q, got %d", badPath, rec.Code)
+		}
 	}
 
-	// 4. Allowed host strips secret & forwarding headers, rewrites cleanly
+	// 4. Allowed host strips secret & forwarding headers, rewrites cleanly, preserves encoded paths
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/r/api.groq.com/openai/v1/models?x=1", nil)
+	req := httptest.NewRequest(http.MethodGet, "/r/api.groq.com/openai/v1/models/a%2Fb?x=1", nil)
 	req.Header.Set("X-Relay-Secret", "s3cr3t")
 	req.Header.Set("X-Forwarded-For", "1.2.3.4")
 	req.Header.Set("CF-Connecting-IP", "1.2.3.4")
+	req.Header.Set("Proxy-Connection", "keep-alive")
 	req.Header.Set("Authorization", "Bearer upstream-tok")
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Header().Get("X-Relay-Node") != "test-node" {
 		t.Fatalf("expected 200 with X-Relay-Node, got %d (%q)", rec.Code, rec.Header().Get("X-Relay-Node"))
 	}
-	if seenReq == nil || seenReq.URL.String() != "https://api.groq.com/openai/v1/models?x=1" {
+	if seenReq == nil || seenReq.URL.String() != "https://api.groq.com/openai/v1/models/a%2Fb?x=1" {
 		t.Fatalf("unexpected upstream url: %v", seenReq)
 	}
-	if seenReq.Header.Get("X-Relay-Secret") != "" || seenReq.Header.Get("X-Forwarded-For") != "" || seenReq.Header.Get("CF-Connecting-IP") != "" {
+	if seenReq.Header.Get("X-Relay-Secret") != "" || seenReq.Header.Get("X-Forwarded-For") != "" ||
+		seenReq.Header.Get("CF-Connecting-IP") != "" || seenReq.Header.Get("Proxy-Connection") != "" {
 		t.Fatalf("privacy/relay headers leaked upstream: %v", seenReq.Header)
 	}
 	if seenReq.Header.Get("Authorization") != "Bearer upstream-tok" {
@@ -77,18 +97,148 @@ func TestHandlerHealthAuthAllowlistAndHeaderStrip(t *testing.T) {
 	}
 }
 
-func TestServeWithRebindGracefulShutdown(t *testing.T) {
+func TestHandlerBodyLimitEnforced(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})
+	h := newHandler("test-node", []byte("s3cr3t"), map[string]bool{"api.groq.com": true}, rt, 16)
+
+	// Known Content-Length over limit -> immediate 413
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/r/api.groq.com/v1/chat", strings.NewReader(strings.Repeat("x", 32)))
+	req.Header.Set("X-Relay-Secret", "s3cr3t")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized Content-Length, got %d", rec.Code)
+	}
+
+	// Unknown Content-Length (chunked) over limit -> MaxBytesReader 413
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/r/api.groq.com/v1/chat", io.NopCloser(strings.NewReader(strings.Repeat("y", 32))))
+	req.ContentLength = -1
+	req.Header.Set("X-Relay-Secret", "s3cr3t")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized chunked body, got %d", rec.Code)
+	}
+}
+
+func TestFallbackResolverRotatesAndPreservesTransport(t *testing.T) {
+	var seen []string
+	addrs := []string{"1.1.1.1:53", "[2606:4700:4700::1111]:53", "8.8.8.8:53"}
+	r := newFallbackResolver(addrs, func(_ context.Context, network, addr string) (net.Conn, error) {
+		seen = append(seen, network+" "+addr)
+		if strings.HasPrefix(addr, "[") {
+			return nil, errors.New("ENETUNREACH")
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	})
+
+	// Call 1 (udp): tries index 0 -> succeeds on 1.1.1.1:53
+	c, err := r.Dial(context.Background(), "udp4", "ignored:53")
+	if err != nil {
+		t.Fatalf("call 1 failed: %v", err)
+	}
+	_ = c.Close()
+
+	// Call 2 (tcp): starts at index 1 (IPv6 fails ENETUNREACH) -> falls through to index 2 (8.8.8.8:53) with tcp
+	c, err = r.Dial(context.Background(), "tcp6", "ignored:53")
+	if err != nil {
+		t.Fatalf("call 2 failed: %v", err)
+	}
+	_ = c.Close()
+
+	want := []string{
+		"udp 1.1.1.1:53",
+		"tcp [2606:4700:4700::1111]:53",
+		"tcp 8.8.8.8:53",
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("unexpected dial sequence: got %v, want %v", seen, want)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Fatalf("dial[%d] = %q, want %q", i, seen[i], want[i])
+		}
+	}
+}
+
+func TestServeWithRebindRecoversAfterListenerFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var listeners []net.Listener
+	var listens atomic.Int32
+	var bounces atomic.Int32
+
+	h := newHandler("test-node", []byte("s3cr3t"), map[string]bool{}, http.DefaultTransport, defaultMaxBodyBytes)
 	done := make(chan error, 1)
-	h := newHandler("test-node", []byte("s3cr3t"), map[string]bool{}, http.DefaultTransport)
 
 	go func() {
-		done <- serveWithRebind(ctx, "127.0.0.1:0", "test-node", 0, h, nil)
+		done <- serveWithRebindListen(ctx, "127.0.0.1:0", "test-node", 0, h, func() {
+			bounces.Add(1)
+		}, func(ctx context.Context, network, addr string) (net.Listener, error) {
+			var lc net.ListenConfig
+			ln, err := lc.Listen(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			listeners = append(listeners, ln)
+			mu.Unlock()
+			listens.Add(1)
+			return ln, nil
+		})
 	}()
 
-	time.Sleep(100 * time.Millisecond)
-	cancel()
+	// Wait for initial listener
+	deadline := time.Now().Add(3 * time.Second)
+	for listens.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if listens.Load() < 1 {
+		t.Fatal("initial listener did not start")
+	}
 
+	// Simulate Android Tailscale tun1 teardown by forcibly closing listener #1
+	mu.Lock()
+	_ = listeners[0].Close()
+	mu.Unlock()
+
+	// Wait for automatic rebind (minBackoff = 1s)
+	deadline = time.Now().Add(4 * time.Second)
+	for listens.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if listens.Load() < 2 || bounces.Load() < 1 {
+		t.Fatalf("expected rebind after listener failure (listens=%d bounces=%d)", listens.Load(), bounces.Load())
+	}
+
+	// Verify rebound listener serves /health
+	mu.Lock()
+	addr := listeners[1].Addr().String()
+	mu.Unlock()
+	resp, err := http.Get("http://" + addr + "/health")
+	if err != nil {
+		t.Fatalf("health check on rebound listener failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on rebound listener, got %d", resp.StatusCode)
+	}
+
+	cancel()
 	select {
 	case err := <-done:
 		if err != nil {

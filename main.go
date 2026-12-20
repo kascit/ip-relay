@@ -12,9 +12,17 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
+)
+
+const (
+	defaultMaxBodyBytes           int64 = 64 << 20 // 64 MiB (accommodates base64 vision payloads, bounds memory)
+	defaultResponseHeaderTimeout        = 90 * time.Second
+	defaultIdleConnTimeout              = 30 * time.Second // <= mobile CGNAT TCP idle timeout
 )
 
 var hopAndPrivacyHeaders = map[string]bool{
@@ -22,6 +30,7 @@ var hopAndPrivacyHeaders = map[string]bool{
 	"keep-alive":          true,
 	"proxy-authenticate":  true,
 	"proxy-authorization": true,
+	"proxy-connection":    true,
 	"te":                  true,
 	"trailer":             true,
 	"transfer-encoding":   true,
@@ -33,11 +42,47 @@ var hopAndPrivacyHeaders = map[string]bool{
 	"cdn-loop":            true,
 }
 
+// Dual-stack public DNS resolvers for Android/Termux (lacks /etc/resolv.conf).
+// Rotates across IPv4 and IPv6 resolvers so a single stalled resolver or 464XLAT blip
+// never pins retries to a dead server.
+var fallbackDNSAddrs = []string{
+	"1.1.1.1:53",
+	"[2606:4700:4700::1111]:53",
+	"8.8.8.8:53",
+	"[2001:4860:4860::8888]:53",
+}
+
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
 	}
 	return fallback
+}
+
+func envDurationSec(key string, fallback time.Duration, minSec, maxSec int) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minSec || n > maxSec {
+		log.Printf("ignoring invalid %s=%q (valid %d..%d); using %s", key, raw, minSec, maxSec, fallback)
+		return fallback
+	}
+	return time.Duration(n) * time.Second
+}
+
+func envInt64Range(key string, fallback, minVal, maxVal int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < minVal || n > maxVal {
+		log.Printf("ignoring invalid %s=%q (valid %d..%d); using %d", key, raw, minVal, maxVal, fallback)
+		return fallback
+	}
+	return n
 }
 
 func parseAllowlist(raw string) map[string]bool {
@@ -57,7 +102,45 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]bool, transport http.RoundTripper) http.Handler {
+func normalizeDNSNetwork(network string) string {
+	if strings.HasPrefix(network, "tcp") {
+		return "tcp"
+	}
+	return "udp"
+}
+
+func newFallbackResolver(addrs []string, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) *net.Resolver {
+	if len(addrs) == 0 {
+		addrs = fallbackDNSAddrs
+	}
+	if dialFn == nil {
+		d := &net.Dialer{Timeout: 4 * time.Second}
+		dialFn = d.DialContext
+	}
+	var counter uint64
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			proto := normalizeDNSNetwork(network)
+			start := int((atomic.AddUint64(&counter, 1) - 1) % uint64(len(addrs)))
+			var lastErr error
+			for i := 0; i < len(addrs); i++ {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				addr := addrs[(start+i)%len(addrs)]
+				conn, err := dialFn(ctx, proto, addr)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+}
+
+func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]bool, transport http.RoundTripper, maxBodyBytes int64) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1, // immediate streaming for SSE
@@ -71,13 +154,21 @@ func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]boo
 				targetPath = trimmed[slash:]
 			}
 
+			targetRawPath := ""
+			if pr.In.URL.RawPath != "" && strings.HasPrefix(pr.In.URL.RawPath, "/r/") {
+				rawTrimmed := strings.TrimPrefix(pr.In.URL.RawPath, "/r/")
+				if rawSlash := strings.IndexByte(rawTrimmed, '/'); rawSlash >= 0 && strings.EqualFold(rawTrimmed[:rawSlash], targetHost) {
+					targetRawPath = rawTrimmed[rawSlash:]
+				}
+			}
+
 			targetURL := &url.URL{
 				Scheme: "https",
 				Host:   strings.ToLower(targetHost),
 			}
 			pr.SetURL(targetURL)
 			pr.Out.URL.Path = targetPath
-			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawPath = targetRawPath
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = targetURL.Host
 
@@ -94,6 +185,15 @@ func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]boo
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				w.Header().Set("X-Relay-Node", nodeName)
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+					"error": "request_too_large",
+					"node":  nodeName,
+				})
+				return
+			}
 			log.Printf("upstream error (%s): %v", r.URL.Path, err)
 			w.Header().Set("X-Relay-Node", nodeName)
 			writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -105,7 +205,17 @@ func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]boo
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
+			return
+		}
 		w.Header().Set("X-Relay-Node", nodeName)
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    true,
 			"node":  nodeName,
@@ -132,6 +242,20 @@ func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]boo
 			return
 		}
 
+		if maxBodyBytes > 0 {
+			if r.ContentLength > maxBodyBytes {
+				w.Header().Set("X-Relay-Node", nodeName)
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+					"error": "request_too_large",
+					"node":  nodeName,
+				})
+				return
+			}
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+			}
+		}
+
 		proxy.ServeHTTP(w, r)
 	})
 
@@ -151,7 +275,7 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 
 // serveWithRebind listens on bindAddr and automatically rebinds with bounded exponential
 // backoff if the underlying network interface / VPN socket is torn down (e.g. Android
-// Tailscale tun0 reconnect causing accept4 EINVAL or boot-time EADDRNOTAVAIL).
+// Tailscale tun1 reconnect causing accept4 EINVAL or boot-time EADDRNOTAVAIL).
 func serveWithRebind(
 	ctx context.Context,
 	bindAddr, nodeName string,
@@ -159,20 +283,34 @@ func serveWithRebind(
 	handler http.Handler,
 	onBounce func(),
 ) error {
+	return serveWithRebindListen(ctx, bindAddr, nodeName, allowedCount, handler, onBounce, nil)
+}
+
+func serveWithRebindListen(
+	ctx context.Context,
+	bindAddr, nodeName string,
+	allowedCount int,
+	handler http.Handler,
+	onBounce func(),
+	listenFn func(ctx context.Context, network, addr string) (net.Listener, error),
+) error {
 	const (
 		minBackoff    = 1 * time.Second
 		maxBackoff    = 15 * time.Second
 		healthyWindow = 30 * time.Second
 	)
 	backoff := minBackoff
-	lc := net.ListenConfig{KeepAlive: 30 * time.Second}
+	if listenFn == nil {
+		lc := net.ListenConfig{KeepAlive: 30 * time.Second}
+		listenFn = lc.Listen
+	}
 
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
 
-		ln, err := lc.Listen(ctx, "tcp", bindAddr)
+		ln, err := listenFn(ctx, "tcp", bindAddr)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -190,6 +328,7 @@ func serveWithRebind(
 			Handler:           handler,
 			ReadHeaderTimeout: 15 * time.Second,
 			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 		}
 
 		serveDone := make(chan struct{})
@@ -206,6 +345,7 @@ func serveWithRebind(
 		log.Printf("ip-relay [%s] listening on %s (%d allowed hosts)", nodeName, ln.Addr().String(), allowedCount)
 		err = srv.Serve(ln)
 		close(serveDone)
+		_ = srv.Close()
 
 		if ctx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
 			return nil
@@ -226,18 +366,9 @@ func serveWithRebind(
 }
 
 func main() {
-	// Android/Termux lacks /etc/resolv.conf; fall back to public DNS for static Go binaries.
+	// Android/Termux lacks /etc/resolv.conf; use rotating dual-stack public DNS for static Go binaries.
 	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
-		net.DefaultResolver = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				d := net.Dialer{Timeout: 5 * time.Second}
-				if c, err := d.DialContext(ctx, "udp", "1.1.1.1:53"); err == nil {
-					return c, nil
-				}
-				return d.DialContext(ctx, "udp", "8.8.8.8:53")
-			},
-		}
+		net.DefaultResolver = newFallbackResolver(fallbackDNSAddrs, nil)
 	}
 
 	secret := strings.TrimSpace(os.Getenv("RELAY_SECRET"))
@@ -255,6 +386,9 @@ func main() {
 		"ALLOWED_HOSTS",
 		"generativelanguage.googleapis.com,api.groq.com,openrouter.ai,api.openai.com,api.anthropic.com,api.x.ai",
 	))
+	maxBodyBytes := envInt64Range("MAX_BODY_BYTES", defaultMaxBodyBytes, 1024, 256<<20)
+	respHeaderTimeout := envDurationSec("RESPONSE_HEADER_TIMEOUT_SEC", defaultResponseHeaderTimeout, 5, 300)
+	idleConnTimeout := envDurationSec("IDLE_CONN_TIMEOUT_SEC", defaultIdleConnTimeout, 5, 300)
 
 	transport := &http.Transport{
 		Proxy: nil,
@@ -265,12 +399,13 @@ func main() {
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          128,
 		MaxIdleConnsPerHost:   64,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       idleConnTimeout,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	handler := newHandler(nodeName, secretBytes, allowedHosts, transport)
+	handler := newHandler(nodeName, secretBytes, allowedHosts, transport, maxBodyBytes)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
