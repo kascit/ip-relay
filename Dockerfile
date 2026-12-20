@@ -1,7 +1,7 @@
 FROM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod main.go ./
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/ip-relay .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ip-relay .
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates
