@@ -161,11 +161,15 @@ func healthcheckURL(bindAddr string) (string, error) {
 	if err != nil || portNum < 1 || portNum > 65535 {
 		return "", errors.New("invalid port in BIND_ADDR for healthcheck")
 	}
-	switch strings.TrimSpace(host) {
-	case "", "0.0.0.0":
+	host = strings.TrimSpace(host)
+	if host == "" {
 		host = "127.0.0.1"
-	case "::":
-		host = "::1"
+	} else if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		if ip.To4() != nil {
+			host = "127.0.0.1"
+		} else {
+			host = "::1"
+		}
 	}
 	return "http://" + net.JoinHostPort(host, strconv.Itoa(portNum)) + "/health", nil
 }

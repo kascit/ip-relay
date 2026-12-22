@@ -382,6 +382,8 @@ func TestHealthcheckHelpers(t *testing.T) {
 		{"0.0.0.0:19090", "http://127.0.0.1:19090/health", false},
 		{":19090", "http://127.0.0.1:19090/health", false},
 		{"[::]:19090", "http://[::1]:19090/health", false},
+		{"[::0]:19090", "http://[::1]:19090/health", false},
+		{" 100.81.179.24 :18080", "http://100.81.179.24:18080/health", false},
 		{"100.81.179.24:18080", "http://100.81.179.24:18080/health", false},
 		{"[::1]:18080", "http://[::1]:18080/health", false},
 		{"invalid", "", true},
