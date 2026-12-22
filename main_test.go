@@ -374,11 +374,31 @@ func TestResolveBindAddr(t *testing.T) {
 }
 
 func TestHealthcheckHelpers(t *testing.T) {
-	if got := healthcheckURL("0.0.0.0:19090"); got != "http://127.0.0.1:19090/health" {
-		t.Fatalf("unexpected healthcheckURL: %q", got)
+	cases := []struct {
+		bindAddr string
+		want     string
+		wantErr  bool
+	}{
+		{"0.0.0.0:19090", "http://127.0.0.1:19090/health", false},
+		{":19090", "http://127.0.0.1:19090/health", false},
+		{"[::]:19090", "http://[::1]:19090/health", false},
+		{"100.81.179.24:18080", "http://100.81.179.24:18080/health", false},
+		{"[::1]:18080", "http://[::1]:18080/health", false},
+		{"invalid", "", true},
+		{"127.0.0.1:0", "", true},
+		{"127.0.0.1:99999", "", true},
 	}
-	if got := healthcheckURL("invalid"); got != "http://127.0.0.1:18080/health" {
-		t.Fatalf("unexpected fallback healthcheckURL: %q", got)
+	for _, tc := range cases {
+		got, err := healthcheckURL(tc.bindAddr)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("expected error for healthcheckURL(%q), got %q", tc.bindAddr, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Fatalf("healthcheckURL(%q) = (%q, %v), want (%q, nil)", tc.bindAddr, got, err, tc.want)
+		}
 	}
 
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,6 +411,14 @@ func TestHealthcheckHelpers(t *testing.T) {
 	defer okSrv.Close()
 	if code := runHealthcheck(okSrv.URL + "/health"); code != 0 {
 		t.Fatalf("expected exit code 0 for healthy server, got %d", code)
+	}
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, okSrv.URL+"/health", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	if code := runHealthcheck(redirSrv.URL + "/health"); code != 1 {
+		t.Fatalf("expected exit code 1 when /health redirects, got %d", code)
 	}
 
 	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

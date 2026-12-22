@@ -152,18 +152,31 @@ func resolveBindAddr(bindAddr, port string) string {
 	return "127.0.0.1:18080"
 }
 
-func healthcheckURL(bindAddr string) string {
-	_, port, err := net.SplitHostPort(bindAddr)
-	if err != nil || strings.TrimSpace(port) == "" {
-		port = "18080"
+func healthcheckURL(bindAddr string) (string, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(bindAddr))
+	if err != nil {
+		return "", errors.New("invalid BIND_ADDR for healthcheck")
 	}
-	return "http://127.0.0.1:" + port + "/health"
+	portNum, err := strconv.Atoi(strings.TrimSpace(port))
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", errors.New("invalid port in BIND_ADDR for healthcheck")
+	}
+	switch strings.TrimSpace(host) {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(portNum)) + "/health", nil
 }
 
 func runHealthcheck(urlStr string) int {
 	client := &http.Client{
 		Timeout:   3 * time.Second,
 		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	resp, err := client.Get(urlStr)
 	if err != nil {
@@ -413,7 +426,12 @@ func main() {
 
 	bindAddr := resolveBindAddr(os.Getenv("BIND_ADDR"), os.Getenv("PORT"))
 	if *healthcheckFlag {
-		os.Exit(runHealthcheck(healthcheckURL(bindAddr)))
+		hcURL, err := healthcheckURL(bindAddr)
+		if err != nil {
+			log.Printf("healthcheck config error: %v", err)
+			os.Exit(1)
+		}
+		os.Exit(runHealthcheck(hcURL))
 	}
 
 	// Android/Termux lacks /etc/resolv.conf; use rotating dual-stack public DNS for static Go binaries.
