@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"flag"
 	"log"
 	"net"
 	"net/http"
@@ -140,7 +142,42 @@ func newFallbackResolver(addrs []string, dialFn func(ctx context.Context, networ
 	}
 }
 
+func resolveBindAddr(bindAddr, port string) string {
+	if b := strings.TrimSpace(bindAddr); b != "" {
+		return b
+	}
+	if p := strings.TrimSpace(port); p != "" {
+		return "0.0.0.0:" + p
+	}
+	return "127.0.0.1:18080"
+}
+
+func healthcheckURL(bindAddr string) string {
+	_, port, err := net.SplitHostPort(bindAddr)
+	if err != nil || strings.TrimSpace(port) == "" {
+		port = "18080"
+	}
+	return "http://127.0.0.1:" + port + "/health"
+}
+
+func runHealthcheck(urlStr string) int {
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	resp, err := client.Get(urlStr)
+	if err != nil {
+		return 1
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusOK {
+		return 0
+	}
+	return 1
+}
+
 func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]bool, transport http.RoundTripper, maxBodyBytes int64) http.Handler {
+	secretDigest := sha256.Sum256(secretBytes)
 	proxy := &httputil.ReverseProxy{
 		Transport:     transport,
 		FlushInterval: -1, // immediate streaming for SSE
@@ -224,8 +261,8 @@ func newHandler(nodeName string, secretBytes []byte, allowedHosts map[string]boo
 	})
 
 	mux.HandleFunc("/r/", func(w http.ResponseWriter, r *http.Request) {
-		provided := []byte(r.Header.Get("X-Relay-Secret"))
-		if len(provided) != len(secretBytes) || subtle.ConstantTimeCompare(provided, secretBytes) != 1 {
+		providedDigest := sha256.Sum256([]byte(r.Header.Get("X-Relay-Secret")))
+		if subtle.ConstantTimeCompare(providedDigest[:], secretDigest[:]) != 1 {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
@@ -371,6 +408,14 @@ func serveWithRebindListen(
 }
 
 func main() {
+	healthcheckFlag := flag.Bool("healthcheck", false, "probe local /health endpoint and exit 0 on HTTP 200")
+	flag.Parse()
+
+	bindAddr := resolveBindAddr(os.Getenv("BIND_ADDR"), os.Getenv("PORT"))
+	if *healthcheckFlag {
+		os.Exit(runHealthcheck(healthcheckURL(bindAddr)))
+	}
+
 	// Android/Termux lacks /etc/resolv.conf; use rotating dual-stack public DNS for static Go binaries.
 	if _, err := os.Stat("/etc/resolv.conf"); err != nil {
 		net.DefaultResolver = newFallbackResolver(fallbackDNSAddrs, nil)
@@ -382,10 +427,6 @@ func main() {
 	}
 	secretBytes := []byte(secret)
 
-	bindAddr := envOr("BIND_ADDR", "")
-	if bindAddr == "" {
-		bindAddr = "0.0.0.0:" + envOr("PORT", "18080")
-	}
 	nodeName := envOr("NODE_NAME", "ip-relay")
 	allowedHosts := parseAllowlist(envOr(
 		"ALLOWED_HOSTS",

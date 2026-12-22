@@ -322,3 +322,85 @@ func TestServeWithRebindDrainsInFlightRequestOnCancel(t *testing.T) {
 		t.Fatal("serveWithRebind did not exit after draining")
 	}
 }
+
+func TestHandlerAuthConstantTimeSHA256(t *testing.T) {
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})
+	h := newHandler("test-node", []byte("s3cr3t-value"), map[string]bool{"api.groq.com": true}, rt, defaultMaxBodyBytes)
+
+	for _, bad := range []string{"", "s", "s3cr3t-valu", "s3cr3t-value-extra", "S3CR3T-VALUE"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/r/api.groq.com/v1/models", nil)
+		if bad != "" {
+			req.Header.Set("X-Relay-Secret", bad)
+		}
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for secret %q, got %d", bad, rec.Code)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/r/api.groq.com/v1/models", nil)
+	req.Header.Set("X-Relay-Secret", "s3cr3t-value")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid secret, got %d", rec.Code)
+	}
+}
+
+func TestResolveBindAddr(t *testing.T) {
+	cases := []struct {
+		bindAddr string
+		port     string
+		want     string
+	}{
+		{"", "", "127.0.0.1:18080"},
+		{"  ", "  ", "127.0.0.1:18080"},
+		{"", "10000", "0.0.0.0:10000"},
+		{"100.81.179.24:18080", "10000", "100.81.179.24:18080"},
+		{"0.0.0.0:18080", "", "0.0.0.0:18080"},
+	}
+	for _, tc := range cases {
+		if got := resolveBindAddr(tc.bindAddr, tc.port); got != tc.want {
+			t.Fatalf("resolveBindAddr(%q, %q) = %q, want %q", tc.bindAddr, tc.port, got, tc.want)
+		}
+	}
+}
+
+func TestHealthcheckHelpers(t *testing.T) {
+	if got := healthcheckURL("0.0.0.0:19090"); got != "http://127.0.0.1:19090/health" {
+		t.Fatalf("unexpected healthcheckURL: %q", got)
+	}
+	if got := healthcheckURL("invalid"); got != "http://127.0.0.1:18080/health" {
+		t.Fatalf("unexpected fallback healthcheckURL: %q", got)
+	}
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+	if code := runHealthcheck(okSrv.URL + "/health"); code != 0 {
+		t.Fatalf("expected exit code 0 for healthy server, got %d", code)
+	}
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer badSrv.Close()
+	if code := runHealthcheck(badSrv.URL + "/health"); code != 1 {
+		t.Fatalf("expected exit code 1 for unhealthy server, got %d", code)
+	}
+	if code := runHealthcheck("http://127.0.0.1:1/health"); code != 1 {
+		t.Fatalf("expected exit code 1 for unreachable server, got %d", code)
+	}
+}

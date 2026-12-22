@@ -1,3 +1,4 @@
 ip-relay
 ip-relay-*
+dist/
 .env
